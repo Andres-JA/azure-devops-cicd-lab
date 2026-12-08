@@ -1,0 +1,64 @@
+name: cloudpulse
+
+x-db-env: &db-env
+  DB_HOST: db
+  DB_NAME: ${POSTGRES_DB:-cloudpulse}
+  DB_USER: ${POSTGRES_USER:-cloudpulse}
+  DB_PASSWORD: ${POSTGRES_PASSWORD:?Copia .env.example a .env y define POSTGRES_PASSWORD}
+  DB_SSLMODE: disable
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cloudpulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en .env}
+      POSTGRES_DB: ${POSTGRES_DB:-cloudpulse}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./backend
+    image: cloudpulse-api:local
+    environment: *db-env
+    networks: [edge, data]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    image: cloudpulse-web:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      API_UPSTREAM: api:8000
+    networks: [edge]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  worker:
+    build: ./worker
+    image: cloudpulse-worker:local
+    environment: *db-env
+    profiles: [jobs]
+    networks: [data, egress]
+    depends_on:
+      db:
+        condition: service_healthy
+
+networks:
+  edge: {}
+  data:
+    internal: true
+  egress: {}
+
+volumes:
+  pgdata: {}
