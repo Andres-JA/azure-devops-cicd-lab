@@ -51,3 +51,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 check
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 test
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 stop
 ```
+
+### Validation evidence
+
+See the [Week 1 implementation notes](docs/docker-implementation.md) and [screenshots](screenshots) for the Docker Compose run, volume persistence, network isolation, non-root containers, and test results.
