@@ -32,3 +32,22 @@ Open [CloudPulse](http://localhost:8080). The dashboard refreshes the stored res
 - HTTP errors, timeouts, and connection failures are recorded separately.
 - The dashboard shows the status, HTTP code, time to receive response headers, and recent history. Its 24-hour availability is the percentage of up or slow samples. A dash indicates there are no samples in that window.
 - The dashboard marks the latest result as stale after 15 minutes.
+
+### Run directly on Windows
+
+This option requires Python 3.12 or later, Node.js 22.12 or later, PowerShell 7.3 or later, and PostgreSQL 18.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements-test.txt -r worker/requirements.txt
+npm.cmd --prefix frontend ci
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 start
+```
+
+Open [CloudPulse](http://localhost:8080). This mode creates a separate PostgreSQL data directory at `.local/postgres` and uses port 55432. Pass `-PostgresBin` with the path to your PostgreSQL `bin` directory if it is installed elsewhere.
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 check
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 test
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/local.ps1 stop
+```
