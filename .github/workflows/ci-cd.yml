@@ -16,7 +16,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Check out source
+      - &checkout
+        name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -40,84 +41,137 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   images:
-    name: Build and scan ${{ matrix.image }}
+    name: Build and scan images
+    if: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
     needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: api
-            context: backend
-          - image: web
-            context: frontend
-          - image: worker
-            context: worker
-    env:
-      COMPONENT: ${{ matrix.image }}
-      BUILD_CONTEXT: ${{ matrix.context }}
-      IMAGE_REF: cloudpulse-${{ matrix.image }}:${{ github.sha }}
     steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
-      - name: Build Docker image
-        id: build
+      - &build_images
+        name: Build Docker images
         shell: bash
         run: |
-          build_args=()
-          if [[ "$COMPONENT" == api ]]; then
-            build_args+=(--build-arg "APP_VERSION=$GITHUB_SHA")
-          fi
-          docker build --pull "${build_args[@]}" --tag "$IMAGE_REF" "$BUILD_CONTEXT"
+          docker build --pull --build-arg "APP_VERSION=$GITHUB_SHA" --tag "cloudpulse-api:$GITHUB_SHA" backend
+          docker build --pull --tag "cloudpulse-web:$GITHUB_SHA" frontend
+          docker build --pull --tag "cloudpulse-worker:$GITHUB_SHA" worker
 
-      - name: Scan image with Trivy
-        id: trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - &install_trivy
+        name: Set up Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
         with:
           version: v0.77.0
-          scan-type: image
-          image-ref: ${{ env.IMAGE_REF }}
-          scanners: vuln
-          vuln-type: os,library
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          format: json
-          output: ${{ runner.temp }}/cloudpulse-trivy.json
-          exit-code: '1'
+          cache: true
 
-      - name: Summarize the Trivy report
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      - &scan_images
+        name: Scan all three images with Trivy
+        shell: bash
+        run: |
+          failed=0
+          for component in api web worker; do
+            image="cloudpulse-$component:$GITHUB_SHA"
+            report="$RUNNER_TEMP/cloudpulse-$component-trivy.json"
+            outcome=success
+            if ! trivy image --image-src docker --scanners vuln --pkg-types os,library \
+              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress \
+              --format json --output "$report" "$image"; then
+              outcome=failure
+              failed=1
+            fi
+
+            if ! counts=$(jq -er '
+              if .SchemaVersion != 2 or (.ArtifactName | type) != "string"
+              then error("Invalid Trivy image report")
+              else
+                [.Results[]?.Vulnerabilities[]?.Severity] as $severities
+                | [([$severities[] | select(. == "HIGH")] | length),
+                   ([$severities[] | select(. == "CRITICAL")] | length)]
+                | @tsv
+              end
+            ' "$report"); then
+              echo "::error::Trivy did not produce a valid report for $image."
+              failed=1
+              continue
+            fi
+            IFS=$'\t' read -r high critical <<< "$counts"
+            if [[ "$high" != 0 || "$critical" != 0 ]]; then
+              outcome=failure
+              failed=1
+            fi
+            printf 'TRIVY_RESULT image=%s high=%s critical=%s outcome=%s\n' "$component" "$high" "$critical" "$outcome"
+            {
+              printf '## Trivy report for `%s`\n\n' "$image"
+              printf '| HIGH with a fix | CRITICAL with a fix | Scan outcome |\n'
+              printf '| ---: | ---: | --- |\n'
+              printf '| %s | %s | %s |\n\n' "$high" "$critical" "$outcome"
+            } >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.Results[]?.Vulnerabilities[]? | [.VulnerabilityID, .PkgName, .InstalledVersion, .FixedVersion] | @tsv' "$report"
+          done
+          exit "$failed"
+
+  publish:
+    name: Build, scan and push images to ACR
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: cloudpulse-acr-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      # Build, scan and push on the same runner so the scanned images are published.
+      - *checkout
+      - *build_images
+      - *install_trivy
+      - *scan_images
+
+      - name: Sign in to Azure with OIDC
+        uses: Azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        env:
+          AZURE_CORE_OUTPUT: none
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Push and verify SHA tags in ACR
         shell: bash
         env:
-          SCAN_OUTCOME: ${{ steps.trivy.outcome }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
+          AZURE_CORE_OUTPUT: none
         run: |
-          report="$RUNNER_TEMP/cloudpulse-trivy.json"
-          if [[ ! -s "$report" ]]; then
-            echo "::error::Trivy did not produce a report for $IMAGE_REF."
-            exit 1
-          fi
+          : "${ACR_NAME:?Set the ACR_NAME repository variable}"
+          : "${RESOURCE_GROUP:?Set the RESOURCE_GROUP repository variable}"
+          registry=$(az acr show --name "$ACR_NAME" --resource-group "$RESOURCE_GROUP" \
+            --query loginServer --output tsv --only-show-errors)
+          test -n "$registry"
+          az acr login --name "$ACR_NAME" --only-show-errors
+          trap 'docker logout "$registry" >/dev/null 2>&1 || true' EXIT
 
-          counts=$(jq -er '
-            if .SchemaVersion != 2 or (.ArtifactName | type) != "string"
-            then error("Invalid Trivy image report")
-            else
-              [.Results[]?.Vulnerabilities[]?.Severity] as $severities
-              | [([$severities[] | select(. == "HIGH")] | length),
-                 ([$severities[] | select(. == "CRITICAL")] | length)]
-              | @tsv
-            end
-          ' "$report")
-          IFS=$'\t' read -r high critical <<< "$counts"
-          printf 'TRIVY_RESULT image=%s high=%s critical=%s outcome=%s\n' "$COMPONENT" "$high" "$critical" "$SCAN_OUTCOME"
+          repositories=(cloudpulse-api cloudpulse-web cloudpulse-worker)
+          for repository in "${repositories[@]}"; do
+            image="$repository:$GITHUB_SHA"
+            docker tag "$image" "$registry/$image"
+            docker push "$registry/$image"
+          done
+
           {
-            printf '## Trivy report for `%s`\n\n' "$IMAGE_REF"
-            printf '| HIGH with a fix | CRITICAL with a fix | Scan outcome |\n'
-            printf '| ---: | ---: | --- |\n'
-            printf '| %s | %s | %s |\n' "$high" "$critical" "$SCAN_OUTCOME"
+            printf '## Images published to `%s`\n\n' "$registry"
+            printf '| Repository | Git SHA tag | ACR digest |\n'
+            printf '| --- | --- | --- |\n'
           } >> "$GITHUB_STEP_SUMMARY"
-
-          jq -r '.Results[]?.Vulnerabilities[]? | [.VulnerabilityID, .PkgName, .InstalledVersion, .FixedVersion] | @tsv' "$report"
+          for repository in "${repositories[@]}"; do
+            digest=$(az acr repository show --name "$ACR_NAME" --image "$repository:$GITHUB_SHA" \
+              --query digest --output tsv --only-show-errors)
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::ACR did not return a digest for $repository:$GITHUB_SHA."
+              exit 1
+            fi
+            printf 'ACR_RESULT repository=%s tag=%s digest=%s\n' "$repository" "$GITHUB_SHA" "$digest"
+            printf '| `%s` | `%s` | `%s` |\n' "$repository" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          done
