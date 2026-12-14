@@ -1,0 +1,123 @@
+name: CloudPulse CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install test dependencies
+        id: dependencies
+        run: python -m pip install -r backend/requirements-test.txt -r worker/requirements.txt
+
+      - name: Run API tests
+        working-directory: backend
+        run: python -m unittest discover -s tests -v
+
+      - name: Run worker tests
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        working-directory: worker
+        run: python -m unittest discover -s tests -v
+
+  images:
+    name: Build and scan ${{ matrix.image }}
+    needs: tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: api
+            context: backend
+          - image: web
+            context: frontend
+          - image: worker
+            context: worker
+    env:
+      COMPONENT: ${{ matrix.image }}
+      BUILD_CONTEXT: ${{ matrix.context }}
+      IMAGE_REF: cloudpulse-${{ matrix.image }}:${{ github.sha }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        id: build
+        shell: bash
+        run: |
+          build_args=()
+          if [[ "$COMPONENT" == api ]]; then
+            build_args+=(--build-arg "APP_VERSION=$GITHUB_SHA")
+          fi
+          docker build --pull "${build_args[@]}" --tag "$IMAGE_REF" "$BUILD_CONTEXT"
+
+      - name: Scan image with Trivy
+        id: trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: image
+          image-ref: ${{ env.IMAGE_REF }}
+          scanners: vuln
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: json
+          output: ${{ runner.temp }}/cloudpulse-trivy.json
+          exit-code: '1'
+
+      - name: Summarize the Trivy report
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          SCAN_OUTCOME: ${{ steps.trivy.outcome }}
+        run: |
+          report="$RUNNER_TEMP/cloudpulse-trivy.json"
+          if [[ ! -s "$report" ]]; then
+            echo "::error::Trivy did not produce a report for $IMAGE_REF."
+            exit 1
+          fi
+
+          counts=$(jq -er '
+            if .SchemaVersion != 2 or (.ArtifactName | type) != "string"
+            then error("Invalid Trivy image report")
+            else
+              [.Results[]?.Vulnerabilities[]?.Severity] as $severities
+              | [([$severities[] | select(. == "HIGH")] | length),
+                 ([$severities[] | select(. == "CRITICAL")] | length)]
+              | @tsv
+            end
+          ' "$report")
+          IFS=$'\t' read -r high critical <<< "$counts"
+          printf 'TRIVY_RESULT image=%s high=%s critical=%s outcome=%s\n' "$COMPONENT" "$high" "$critical" "$SCAN_OUTCOME"
+          {
+            printf '## Trivy report for `%s`\n\n' "$IMAGE_REF"
+            printf '| HIGH with a fix | CRITICAL with a fix | Scan outcome |\n'
+            printf '| ---: | ---: | --- |\n'
+            printf '| %s | %s | %s |\n' "$high" "$critical" "$SCAN_OUTCOME"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          jq -r '.Results[]?.Vulnerabilities[]? | [.VulnerabilityID, .PkgName, .InstalledVersion, .FixedVersion] | @tsv' "$report"
