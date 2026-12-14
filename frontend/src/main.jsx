@@ -172,7 +172,7 @@ function App() {
       <main>
         <div className="page-head">
           <div>
-            <h1>Monitoreo de API en Azure</h1>
+            <h1>Monitoreo de API</h1>
             <a className="endpoint" href={endpoint} target="_blank" rel="noreferrer">
               <span>GET</span> {endpoint.replace('https://', '')} <span aria-hidden="true">↗</span>
             </a>
