@@ -3,6 +3,9 @@ name: CloudPulse CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'screenshots/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -122,6 +125,11 @@ jobs:
     concurrency:
       group: cloudpulse-acr-${{ github.sha }}
       cancel-in-progress: false
+    outputs:
+      registry: ${{ steps.acr.outputs.registry }}
+      api_digest: ${{ steps.acr.outputs.api_digest }}
+      web_digest: ${{ steps.acr.outputs.web_digest }}
+      worker_digest: ${{ steps.acr.outputs.worker_digest }}
     steps:
       # Build, scan and push on the same runner so the scanned images are published.
       - *checkout
@@ -129,7 +137,8 @@ jobs:
       - *install_trivy
       - *scan_images
 
-      - name: Sign in to Azure with OIDC
+      - &azure_login
+        name: Sign in to Azure with OIDC
         uses: Azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         env:
           AZURE_CORE_OUTPUT: none
@@ -139,6 +148,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Push and verify SHA tags in ACR
+        id: acr
         shell: bash
         env:
           ACR_NAME: ${{ vars.ACR_NAME }}
@@ -150,6 +160,7 @@ jobs:
           registry=$(az acr show --name "$ACR_NAME" --resource-group "$RESOURCE_GROUP" \
             --query loginServer --output tsv --only-show-errors)
           test -n "$registry"
+          printf 'registry=%s\n' "$registry" >> "$GITHUB_OUTPUT"
           az acr login --name "$ACR_NAME" --only-show-errors
           trap 'docker logout "$registry" >/dev/null 2>&1 || true' EXIT
 
@@ -173,5 +184,44 @@ jobs:
               exit 1
             fi
             printf 'ACR_RESULT repository=%s tag=%s digest=%s\n' "$repository" "$GITHUB_SHA" "$digest"
+            printf '%s_digest=%s\n' "${repository#cloudpulse-}" "$digest" >> "$GITHUB_OUTPUT"
             printf '| `%s` | `%s` | `%s` |\n' "$repository" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
           done
+
+  deploy:
+    name: Deploy to Azure and run smoke tests
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: cloudpulse-azure-main
+      cancel-in-progress: false
+    steps:
+      - name: Confirm the deployment commit is current on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "::error::The deployment commit has been superseded on main."
+            exit 1
+          fi
+
+      - *checkout
+      - *azure_login
+
+      - name: Deploy published images and verify HTTPS endpoints
+        shell: bash
+        env:
+          RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
+          WEB_URL: ${{ vars.WEB_URL }}
+          REGISTRY: ${{ needs.publish.outputs.registry }}
+          API_DIGEST: ${{ needs.publish.outputs.api_digest }}
+          WEB_DIGEST: ${{ needs.publish.outputs.web_digest }}
+          WORKER_DIGEST: ${{ needs.publish.outputs.worker_digest }}
+          AZURE_CORE_OUTPUT: none
+        run: bash scripts/deploy-cloudpulse.sh
